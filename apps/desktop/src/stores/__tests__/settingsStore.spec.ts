@@ -947,6 +947,12 @@ describe("normalizeEditorSettings", () => {
     expect(normalizeEditorSettings({ resultRunDisplayMode: "invalid" as any }).resultRunDisplayMode).toBe("tabs");
   });
 
+  it("keeps the DDL button visible unless explicitly disabled", () => {
+    expect(normalizeEditorSettings({}).showQueryResultDdlButton).toBe(true);
+    expect(normalizeEditorSettings({ showQueryResultDdlButton: false }).showQueryResultDdlButton).toBe(false);
+    expect(normalizeEditorSettings({ showQueryResultDdlButton: "false" } as any).showQueryResultDdlButton).toBe(true);
+  });
+
   it("defaults multi-statement execution to the result table and preserves the summary option", () => {
     expect(normalizeEditorSettings({}).multiStatementDefaultView).toBe("result");
     expect(normalizeEditorSettings({ multiStatementDefaultView: "summary" }).multiStatementDefaultView).toBe("summary");
@@ -1354,6 +1360,41 @@ describe("normalizeEditorSettings - continueOnErrorOnBatch", () => {
   it("treats non-boolean values as false", () => {
     expect(normalizeEditorSettings({ continueOnErrorOnBatch: "yes" } as any).continueOnErrorOnBatch).toBe(false);
     expect(normalizeEditorSettings({ continueOnErrorOnBatch: 1 } as any).continueOnErrorOnBatch).toBe(false);
+  });
+});
+
+describe("normalizeEditorSettings - blockDdlExecution", () => {
+  it("defaults blockDdlExecution to false", () => {
+    expect(normalizeEditorSettings({}).blockDdlExecution).toBe(false);
+  });
+
+  it("preserves enabled blockDdlExecution while confirmDangerousSqlExecution is enabled", () => {
+    expect(normalizeEditorSettings({ blockDdlExecution: true }).blockDdlExecution).toBe(true);
+    expect(normalizeEditorSettings({ confirmDangerousSqlExecution: true, blockDdlExecution: true }).blockDdlExecution).toBe(true);
+  });
+
+  it("forces blockDdlExecution to false when parent confirmDangerousSqlExecution is disabled", () => {
+    expect(normalizeEditorSettings({ confirmDangerousSqlExecution: false, blockDdlExecution: true }).blockDdlExecution).toBe(false);
+  });
+
+  it("treats non-boolean values as false", () => {
+    expect(normalizeEditorSettings({ blockDdlExecution: "yes" } as any).blockDdlExecution).toBe(false);
+    expect(normalizeEditorSettings({ blockDdlExecution: 1 } as any).blockDdlExecution).toBe(false);
+  });
+
+  it("keeps updateEditorSettings consistent when toggling confirmDangerousSqlExecution", async () => {
+    setActivePinia(createPinia());
+    const { useSettingsStore } = await import("@/stores/settingsStore");
+    const store = useSettingsStore();
+    store.updateEditorSettings({ confirmDangerousSqlExecution: true, blockDdlExecution: true });
+    expect(store.editorSettings.blockDdlExecution).toBe(true);
+
+    store.updateEditorSettings({ confirmDangerousSqlExecution: false });
+    expect(store.editorSettings.confirmDangerousSqlExecution).toBe(false);
+    expect(store.editorSettings.blockDdlExecution).toBe(false);
+
+    store.updateEditorSettings({ blockDdlExecution: true });
+    expect(store.editorSettings.blockDdlExecution).toBe(false);
   });
 });
 
