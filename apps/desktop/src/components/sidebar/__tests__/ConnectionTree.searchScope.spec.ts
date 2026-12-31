@@ -1,11 +1,9 @@
 import { computed, effectScope, nextTick, reactive, ref, type Ref } from "vue";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { useSidebarSearchIndexes } from "@/composables/useSidebarSearchIndexes";
-import { sidebarNavigationSettings } from "@/lib/sidebar/sidebarNavigationPreferences";
 import { useSidebarRemoteSearch } from "@/composables/useSidebarRemoteSearch";
-import { flattenTree, type FlatTreeNode } from "@/composables/useFlatTree";
-import { connectionShouldDiscoverJdbcSchemas, connectionUsesDatabaseObjectTreeMode, effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
-import { usesTreeSchemaMode } from "@/lib/database/databaseFeatureSupport";
+import { flattenTree } from "@/composables/useFlatTree";
+import { connectionShouldDiscoverJdbcSchemas, connectionUsesTreeSchemaMode, effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 import { collectSidebarGlobalSearchIndexes, sidebarIndexedObjectGroupTypes } from "@/lib/sidebar/sidebarGlobalSearchIndex";
 import { collectSidebarRemoteSearchResults, mergeSidebarRemoteSearchResults, type SidebarRemoteSearchResult } from "@/lib/sidebar/sidebarRemoteSearch";
 import { createSidebarLabelMatcher } from "@/lib/sidebar/sidebarSearch";
@@ -28,36 +26,8 @@ import { resolveSidebarSearchDatabaseScope, restrictSidebarSearchTreeToDatabase 
 import type { TableInfo, TreeNode } from "@/types/database";
 import { runSidebarSearchTasks } from "../sidebarSearchTaskRunner";
 import { compileConnectionTreeTestScript } from "./connectionTreeTestScript";
-import { findTreeNodeById } from "@/lib/sql/newQueryContext";
-
-test("keeps all navigation choices without adding other databases to selected-database search hits", () => {
-  const picker: TreeNode = { id: "c:picker", type: "relational-scope", label: "database", connectionId: "c", relationalNavigationContainer: { connectionId: "c", kind: "database" }, relationalNavigationOptions: ["app", "other"] };
-  const scoped = { ...picker, relationalNavigationOptions: ["app"] };
-  const table: TreeNode = { id: "app:orders", type: "table", label: "orders", database: "app", connectionId: "c" };
-  const root: TreeNode = { id: "c", type: "connection", label: "server", connectionId: "c", isExpanded: true, children: [scoped, table] };
-  const bindings = {
-    computed,
-    flattenTree,
-    findTreeNodeById,
-    navigationNodes: ref([root]),
-    relationalScopeTree: ref([{ ...root, children: [picker] }]),
-    isTreeSearchFiltering: ref(true),
-    deferredSearchQuery: ref("orders"),
-    activeSearchDatabase: ref({ connectionId: "c", database: "app" }),
-    shouldRenderSidebarTableSearchControls: () => false,
-    settingsStore: { editorSettings: {} },
-    store: { sidebarTableSearchQueries: {} },
-    insertSidebarTableSearchControls: (rows: FlatTreeNode[]) => rows,
-  };
-  const source = compileConnectionTreeTestScript(["flatNodes"]);
-  const rows = new Function(...Object.keys(bindings), source + ";return flatNodes.value;")(...Object.values(bindings)) as FlatTreeNode[];
-  expect(rows.map((row) => row.node.id)).toEqual(["c", "c:picker", "app:orders"]);
-  expect(rows[1]!.node.relationalNavigationOptions).toEqual(["app", "other"]);
-  expect(scoped.relationalNavigationOptions).toEqual(["app"]);
-});
 
 const compiled = compileConnectionTreeTestScript([
-  "globalSearchRoots",
   "searchOnlyExpandedBranches",
   "selectSidebarListOption",
   "selectedSidebarListOptions",
@@ -69,6 +39,7 @@ const compiled = compileConnectionTreeTestScript([
   "globalSearchDatabaseScope",
   "globalSearchContext",
   "qualifiedGlobalSearch",
+  "keepSearchNavigation",
   "globalIndexSearchQuery",
   "globalTableSearchScopes",
   "remoteSearchResults",
@@ -96,10 +67,6 @@ function fixture(display: "grouped" | "simple" = "grouped") {
   const settingsStore = reactive({ editorSettings: { sidebarGlobalSearchLocal: false, sidebarObjectDisplay: display, sidebarSearchOpenedDatabasesOnly: true } });
   const queryStore = reactive({ openDatabaseKeys: new Set<string>() });
   const store = reactive({
-    relationalNavigationSelections: {},
-    projectRelationalNavigationTree: (nodes: readonly TreeNode[]) => nodes,
-    relationalNavigationAllowsScope: () => true,
-    relationalNavigationSearchChildren: (node: TreeNode) => node.children ?? [],
     activeConnectionId: "conn",
     collapseAllTreeNodes: vi.fn(() => {
       for (const node of databases) node.isExpanded = false;
@@ -149,7 +116,6 @@ function fixture(display: "grouped" | "simple" = "grouped") {
     deferredSearchQuery: searchQuery,
     regexMode: ref(false),
     settingsStore,
-    sidebarNavigationSettings,
     queryStore,
     store,
     selectedSearchScopes: ref([]),
@@ -166,9 +132,8 @@ function fixture(display: "grouped" | "simple" = "grouped") {
     sidebarIndexedObjectGroupTypes,
     resolveSidebarSearchDatabaseScope,
     connectionShouldDiscoverJdbcSchemas,
-    connectionUsesDatabaseObjectTreeMode,
+    connectionUsesTreeSchemaMode,
     effectiveDatabaseTypeForConnection,
-    usesTreeSchemaMode,
     toast: onError,
   };
   const scope = effectScope();
@@ -314,6 +279,19 @@ test("expanded-only search keeps visible partition matches and follows subsequen
   expect(visible()).not.toContain("child");
   table.children[0]!.isExpanded = true;
   expect(visible()).toContain("child");
+});
+
+test("selecting a database hides unmatched navigation groups while keeping matching tables", () => {
+  const view = fixture();
+  const database = view.databases[0]!;
+  view.openDatabase(database);
+  database.children![0]!.children!.push({ id: "orders", type: "table", label: "orders", connectionId: "conn", database: database.database });
+  const visible = () => flattenTree(view.filteredNodes.value).map(({ id }) => id);
+  view.searchQuery.value = "orders";
+  expect(visible()).toContain(`${database.id}:procedures`);
+
+  view.activeSearchDatabase.value = database;
+  expect(visible()).toEqual(["conn", database.id, `${database.id}:tables`, "orders"]);
 });
 
 test("expanded branches intersect with the selected database and type without reviving hidden object-browser rows", () => {
@@ -742,4 +720,18 @@ test.each(["grouped", "simple"] as const)("tracks opened linked-server catalogs 
   expect(view.remoteSearchResults.value.map((result) => result.schema)).toEqual(["dbo"]);
   expect(view.isSidebarSearchLoading.value).toBe(false);
   expect(view.onError).not.toHaveBeenCalled();
+});
+
+test("qualified searches drop navigation-only branches and clearing restores the original tree", () => {
+  const view = fixture("simple");
+  const db = view.databases[0]!;
+  view.openDatabase(db);
+  const visible = () => flattenTree(view.filteredNodes.value).map(({ id }) => id);
+  const original = visible();
+  view.searchQuery.value = "absent";
+  expect(visible()).toContain(db.id);
+  view.searchQuery.value = "missing.absent";
+  expect(visible()).toEqual([]);
+  view.searchQuery.value = "";
+  expect(visible()).toEqual(original);
 });

@@ -379,14 +379,25 @@ impl<'a> FromSql<'a> for PgSystemU32 {
     }
 }
 
-/// A `FromSql` adapter that accepts any PostgreSQL type and reads its raw
-/// bytes as a UTF-8 string. This is used as a last-resort fallback to handle
-/// custom types (enums, domains, etc.) that tokio_postgres cannot map to
+// PostgreSQL tidsend writes the block number and offset in network byte order.
+// Small tuple IDs are also valid UTF-8, but consist almost entirely of control bytes.
+fn decode_pg_tid(raw: &[u8]) -> Option<String> {
+    let &[a, b, c, d, e, f] = raw else { return None };
+    let block = u32::from_be_bytes([a, b, c, d]);
+    let offset = u16::from_be_bytes([e, f]);
+    Some(format!("({block},{offset})"))
+}
+
+/// Decode tuple IDs before treating unhandled values as UTF-8 strings.
+/// This fallback covers custom types (enums, domains, etc.) that tokio_postgres cannot map to
 /// built-in Rust types in the binary protocol.
 struct PgAnyString(String);
 
 impl<'a> FromSql<'a> for PgAnyString {
-    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        if *ty == Type::TID {
+            return decode_pg_tid(raw).map(Self).ok_or_else(|| "invalid PostgreSQL tid binary value".into());
+        }
         std::str::from_utf8(raw)
             .map(|s| PgAnyString(s.to_string()))
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Sync + Send>)
@@ -650,6 +661,11 @@ fn pg_ndim_array_element_json(element_type: Option<&Type>, bytes: &[u8]) -> serd
         if let Ok(value) = <f64 as FromSql>::from_sql(ty, bytes) {
             return pg_float_number(value);
         }
+    }
+    if *ty == Type::TID {
+        return decode_pg_tid(bytes)
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|| super::binary_value_to_json(bytes));
     }
     if *ty == Type::NUMERIC {
         if let Some(text) = decode_pg_numeric_bytes(bytes) {
@@ -2372,6 +2388,8 @@ async fn execute_select_prepared(
     );
     let mut truncated = false;
 
+    let mut budget = super::QuerySnapshotBudget::current();
+    let row_limit = budget.as_mut().map_or(row_limit, |limit| limit.include_columns(&columns, &column_types));
     let rows_start = Instant::now();
     while let Some(row_result) = stream.next().await {
         if let Some(progress_clock) = progress_clock {
@@ -2393,6 +2411,10 @@ async fn execute_select_prepared(
             }
             values.push(value);
         }
+        if budget.as_mut().is_some_and(|limit| !limit.accept_row(&values, &row_srids, &[], &[])) {
+            truncated = true;
+            break;
+        }
         result_rows.push(values);
         spatial_values.push(row_srids);
     }
@@ -2412,6 +2434,7 @@ async fn execute_select_prepared(
         column_sortables: Vec::new(),
         spatial_columns,
         raw_key_cells: Vec::new(),
+        raw_blob_cells: None,
         spatial_values,
         rows: result_rows,
         affected_rows: 0,
@@ -2456,6 +2479,8 @@ async fn execute_select_text(
             .filter_map(|(index, col_type)| (*col_type == PgColType::Geometry).then_some(index)),
     );
     let mut truncated = false;
+    let mut budget = super::QuerySnapshotBudget::current();
+    let mut row_limit = row_limit;
 
     while let Some(message) = stream.next().await {
         if let Some(progress_clock) = progress_clock {
@@ -2477,6 +2502,12 @@ async fn execute_select_text(
                         .map(|c| client.decode(c.name()))
                         .collect::<Result<_, _>>()
                         .map_err(pg_error_to_string)?;
+                }
+                if result_rows.is_empty() {
+                    if let Some(limit) = &mut budget {
+                        row_limit =
+                            limit.include_columns(&columns, prepared_column_types.as_deref().unwrap_or_default());
+                    }
                 }
                 if result_rows.len() >= row_limit {
                     truncated = true;
@@ -2502,6 +2533,10 @@ async fn execute_select_text(
                         }
                     }
                 }
+                if budget.as_mut().is_some_and(|limit| !limit.accept_row(&values, &row_srids, &[], &[])) {
+                    truncated = true;
+                    break;
+                }
                 result_rows.push(values);
                 spatial_values.push(row_srids);
             }
@@ -2523,6 +2558,7 @@ async fn execute_select_text(
         column_sortables: Vec::new(),
         spatial_columns,
         raw_key_cells: Vec::new(),
+        raw_blob_cells: None,
         spatial_values,
         rows: result_rows,
         affected_rows: 0,
@@ -5992,6 +6028,7 @@ fn gauss_partition_nodes(
             is_leaf: !has_children,
             row_estimate: row.row_estimate,
             total_bytes: None,
+            tablespace: None,
             children: child_nodes,
         });
     }
@@ -6153,6 +6190,7 @@ fn build_partition_nodes(
             is_leaf: children.is_empty(),
             row_estimate,
             total_bytes,
+            tablespace: None,
             children,
         });
     }
@@ -8579,103 +8617,6 @@ pub async fn list_objects(
     Ok(object_rows_to_infos(&rows, schema))
 }
 
-fn list_objects_page_sql(sql: &str) -> String {
-    let source = sql.strip_suffix(" ORDER BY sort_order, object_name").unwrap_or(sql);
-    format!(
-        "SELECT * FROM ({source}) objects \
-         WHERE (array_length($4::text[], 1) IS NULL OR object_type = ANY($4::text[])) \
-           AND (object_name ILIKE $2 ESCAPE '\\' OR ($3 <> '' AND object_name ILIKE $3 ESCAPE '\\')) \
-         ORDER BY sort_order, object_name COLLATE \"C\", object_type COLLATE \"C\", \
-                  signature COLLATE \"C\" NULLS FIRST, parent_schema COLLATE \"C\" NULLS FIRST, \
-                  parent_name COLLATE \"C\" NULLS FIRST \
-         LIMIT $5 OFFSET $6"
-    )
-}
-
-pub async fn list_objects_paged(
-    pool: &Pool,
-    schema: &str,
-    include_relations: bool,
-    include_routines: bool,
-    include_custom_types: bool,
-    object_types: Option<&[String]>,
-    filter: Option<&str>,
-    limit: usize,
-    offset: usize,
-) -> Result<Vec<ObjectInfo>, String> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let include_custom_types = include_custom_types && !is_postgres_system_schema(schema);
-    if !include_relations && !include_routines && !include_custom_types {
-        return Ok(Vec::new());
-    }
-    let filter = filter.unwrap_or("").trim();
-    let filter_pattern = like_contains_pattern(filter);
-    let fuzzy_filter_pattern =
-        if crate::sql::fuzzy_filter_enabled(filter) { like_fuzzy_pattern(filter) } else { String::new() };
-    let object_types: Vec<String> = object_types
-        .unwrap_or_default()
-        .iter()
-        .map(|object_type| object_type.trim().to_ascii_uppercase().replace(' ', "_"))
-        .collect();
-    let limit = i64::try_from(limit).map_err(|_| "Object page limit exceeds PostgreSQL bigint".to_string())?;
-    let offset = i64::try_from(offset).map_err(|_| "Object page offset exceeds PostgreSQL bigint".to_string())?;
-    let client = checkout_postgres_client(pool, None, super::connection_timeout()).await?;
-    let client = &EncodingClient::new(&client);
-    let (has_proc_prokind, has_proc_prosp, has_function_identity_arguments) = if include_routines {
-        (
-            postgres_proc_has_prokind(client).await?,
-            postgres_proc_has_prosp(client).await?,
-            postgres_has_function_identity_arguments(client).await?,
-        )
-    } else {
-        (false, false, false)
-    };
-    let params: &[(&(dyn tokio_postgres::types::ToSql + Sync), Type)] = &[
-        (&schema, Type::VARCHAR),
-        (&filter_pattern, Type::VARCHAR),
-        (&fuzzy_filter_pattern, Type::VARCHAR),
-        (&object_types, Type::TEXT_ARRAY),
-        (&limit, Type::INT8),
-        (&offset, Type::INT8),
-    ];
-    let timestamps = if include_relations || include_routines {
-        postgres_object_timestamp_support(client).await.unwrap_or_else(|error| {
-            log::debug!("[postgres][list_objects_paged:timestamp-probe] error={error}");
-            ObjectTimestampSupport::default()
-        })
-    } else {
-        ObjectTimestampSupport::default()
-    };
-    let query = |timestamps| async move {
-        let source = list_objects_sql_with_timestamps(
-            timestamps,
-            has_proc_prokind,
-            has_proc_prosp,
-            has_function_identity_arguments,
-            include_relations,
-            include_routines,
-            include_custom_types,
-            false,
-            SignatureText::Qualified,
-        );
-        let sql = list_objects_page_sql(&source);
-        client.query_typed(&sql, params).await.map_err(pg_error_to_string_plain)
-    };
-    let rows = match query(timestamps).await {
-        Ok(rows) => rows,
-        Err(error) if timestamps != ObjectTimestampSupport::default() => {
-            log::debug!("[postgres][list_objects_paged:timestamp-fallback] primary_error={error}");
-            query(ObjectTimestampSupport::default())
-                .await
-                .map_err(|fallback| format!("{error}; timestamp fallback failed: {fallback}"))?
-        }
-        Err(error) => return Err(error),
-    };
-    Ok(object_rows_to_infos(&rows, schema))
-}
-
 /// openGauss variant of [`list_objects`]: top-level routines exclude package
 /// members (`propackage = true`), which are surfaced under their PACKAGE nodes
 /// by [`list_opengauss_packages`] instead.
@@ -10920,6 +10861,7 @@ pub async fn execute_query_with_max_rows(
                 column_sortables: Vec::new(),
                 spatial_columns: vec![],
                 raw_key_cells: Vec::new(),
+                raw_blob_cells: None,
                 spatial_values: vec![],
                 rows: vec![],
                 affected_rows: affected,
@@ -11783,6 +11725,7 @@ async fn execute_query_with_max_rows_inner(
             column_sortables: Vec::new(),
             spatial_columns: vec![],
             raw_key_cells: Vec::new(),
+            raw_blob_cells: None,
             spatial_values: vec![],
             rows: vec![],
             affected_rows: affected,
@@ -16487,6 +16430,28 @@ cat >&3"#,
     }
 
     #[test]
+    fn pg_tid_uses_unsigned_block_and_offset_in_scalar_and_array_results() {
+        let value = |ty: Type, raw: Vec<u8>| {
+            let kind = classify_pg_type(ty.name());
+            pg_value_to_json_classified(&BinaryCell { ty, raw }, 0, kind)
+        };
+        assert_eq!(value(Type::TID, decode_hex("000000000001")), "(0,1)");
+        assert_eq!(value(Type::TID, decode_hex("010203040506")), "(16909060,1286)");
+        assert_eq!(value(Type::TID, vec![255; 6]), "(4294967295,65535)");
+        assert_eq!(value(Type::TID, vec![0; 6]), "(0,0)");
+        assert_eq!(value(Type::TEXT, b"abcdef".to_vec()), "abcdef");
+        assert!(PgAnyString::from_sql(&Type::TID, &[0; 5]).is_err());
+        assert!(PgAnyString::from_sql(&Type::TID, &[0; 7]).is_err());
+        assert!(Option::<PgAnyString>::from_sql_nullable(&Type::TID, None).unwrap().is_none());
+
+        let elements = [Some(decode_hex("000000010002")), None];
+        let flat = pg_array_binary(Type::TID.oid(), &elements);
+        assert_eq!(value(Type::TID_ARRAY, flat), serde_json::json!(["(1,2)", null]));
+        let nested = postgres_ndim_array_binary(&Type::TID, &[1, 2], &elements);
+        assert_eq!(value(Type::TID_ARRAY, nested), r#"{{"(1,2)",NULL}}"#);
+    }
+
+    #[test]
     fn pg_float_columns_return_non_finite_values_instead_of_null() {
         let value = |type_name: &str, ty: Type, raw: Vec<u8>| {
             pg_value_to_json_classified(&BinaryCell { ty, raw }, 0, classify_pg_type(type_name))
@@ -19708,51 +19673,6 @@ cat >&3"#,
     }
 
     #[test]
-    fn list_objects_page_filters_the_combined_catalog_before_its_window() {
-        let source = list_objects_sql(false, true, false, true, true, true, true, false);
-        let sql = list_objects_page_sql(&source);
-        let statements = Parser::parse_sql(&PostgreSqlDialect {}, &sql).expect("valid PostgreSQL catalog query");
-        assert_eq!(statements.len(), 1);
-        assert!(matches!(statements[0], Statement::Query(_)));
-        assert!(sql.starts_with("SELECT * FROM (SELECT"));
-        assert!(sql.contains("FROM pg_catalog.pg_class"));
-        assert!(sql.contains("FROM pg_catalog.pg_proc"));
-        assert!(sql.contains("FROM pg_catalog.pg_type"));
-        let type_filter = sql.find("object_type = ANY($4::text[])").unwrap();
-        let name_filter = sql.find("object_name ILIKE $2 ESCAPE '\\'").unwrap();
-        let ordering = sql.find("ORDER BY sort_order").unwrap();
-        let window = sql.find("LIMIT $5 OFFSET $6").unwrap();
-        assert!(type_filter < ordering && name_filter < ordering && ordering < window);
-        assert_eq!(sql.matches("ORDER BY sort_order").count(), 1);
-        assert!(!source.contains("LIMIT"), "the original full catalog must remain unbounded");
-    }
-
-    #[test]
-    fn list_objects_page_orders_overloads_and_partition_parents_consistently() {
-        let source = list_objects_sql(false, true, false, true, true, true, false, false);
-        let sql = list_objects_page_sql(&source);
-        assert!(sql.contains("object_name COLLATE \"C\", object_type COLLATE \"C\""));
-        assert!(sql.contains("signature COLLATE \"C\" NULLS FIRST"));
-        assert!(sql.contains("parent_schema COLLATE \"C\" NULLS FIRST"));
-        assert!(sql.contains("parent_name COLLATE \"C\" NULLS FIRST"));
-        assert!(sql.contains("pg_get_function_identity_arguments(p.oid) AS signature"));
-        assert!(sql.contains("pc.relkind = 'p'"));
-    }
-
-    #[test]
-    fn list_objects_page_keeps_type_and_partition_metadata_in_both_timestamp_paths() {
-        for include_timestamps in [true, false] {
-            let source = list_objects_sql(include_timestamps, true, false, true, true, true, true, false);
-            let sql = list_objects_page_sql(&source);
-            assert!(sql.contains("obj_description(c.oid) AS object_comment"));
-            assert!(sql.contains("t.typelem = 0"));
-            assert!(sql.contains("t.typrelid = 0 OR c.relkind = 'c'"));
-            assert!(sql.contains("pg_catalog.pg_inherits"));
-            assert!(sql.contains("LIMIT $5 OFFSET $6"));
-        }
-    }
-
-    #[test]
     fn list_objects_sql_includes_custom_types_when_enabled() {
         let sql = list_objects_sql(true, true, false, true, true, true, true, false);
         assert!(sql.contains("pg_catalog.pg_type"));
@@ -20177,6 +20097,7 @@ cat >&3"#,
             column_sortables: Vec::new(),
             spatial_columns: Vec::new(),
             raw_key_cells: Vec::new(),
+            raw_blob_cells: None,
             spatial_values: Vec::new(),
             rows: vec![vec![
                 serde_json::json!("amount"),

@@ -1268,6 +1268,7 @@ pub struct AgentDriverClient {
     shared_runtime: Option<Arc<AgentRuntimeClient>>,
     agent_session_id: Option<String>,
     cached_query: Option<CachedAgentQuery>,
+    connected_compatibility_mode: Option<String>,
     /// Driver-reported identifier quoting, captured once after connect.
     /// Keeping this on the client avoids a connection-info RPC on every query.
     identifier_quote: Option<String>,
@@ -1279,6 +1280,7 @@ pub struct AgentDriverClient {
 /// shared Agent runtime after the pool has been removed from routing.
 pub struct PooledAgentClient {
     client: tokio::sync::Mutex<AgentDriverClient>,
+    _tunnel_listener: Option<tokio_util::sync::DropGuard>,
     shared_runtime: Option<Arc<AgentRuntimeClient>>,
     agent_session_id: Option<String>,
     identifier_quote: Option<String>,
@@ -1292,11 +1294,18 @@ impl PooledAgentClient {
         let identifier_quote = client.identifier_quote.clone();
         Self {
             client: tokio::sync::Mutex::new(client),
+            _tunnel_listener: None,
             shared_runtime,
             agent_session_id,
             identifier_quote,
             compatibility_mode: None,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_tunnel_listener(mut self, listener: Option<tokio_util::sync::DropGuard>) -> Self {
+        self._tunnel_listener = listener;
+        self
     }
 
     pub fn with_compatibility_mode(mut self, mode: Option<String>) -> Self {
@@ -1527,8 +1536,6 @@ impl AgentHandshake {
 pub enum AgentCapability {
     ZooKeeperEndpointRoutes,
     ExactMetadataIdentityV1,
-    ObjectListCommentsV1,
-    TableListCommentsV1,
     BlobBindStatementsV1,
     PlRoutineInspectV1,
     PlRoutineExecuteV2,
@@ -1645,7 +1652,7 @@ fn parse_agent_rpc_error_header(header: &str) -> (Option<i64>, String) {
 }
 
 impl AgentCapability {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 38] = [
         Self::ZooKeeperEndpointRoutes,
         Self::Connect,
         Self::TestConnection,
@@ -1678,8 +1685,6 @@ impl AgentCapability {
         Self::ExactMetadataIdentityV1,
         Self::DatapumpV1,
         Self::QueryPageBytesV1,
-        Self::ObjectListCommentsV1,
-        Self::TableListCommentsV1,
         Self::PlRoutineInspectV1,
         Self::PlRoutineExecuteV2,
         Self::MultiSession,
@@ -1692,8 +1697,6 @@ impl AgentCapability {
         match self {
             Self::ZooKeeperEndpointRoutes => "zookeeper_endpoint_routes",
             Self::ExactMetadataIdentityV1 => "exact_metadata_identity_v1",
-            Self::ObjectListCommentsV1 => "object_list_comments_v1",
-            Self::TableListCommentsV1 => "table_list_comments_v1",
             Self::BlobBindStatementsV1 => "blob_bind_statements_v1",
             Self::PlRoutineInspectV1 => "pl_routine_inspect_v1",
             Self::PlRoutineExecuteV2 => "pl_routine_execute_v2",
@@ -2498,6 +2501,7 @@ impl AgentDriverClient {
             shared_runtime: None,
             agent_session_id: None,
             cached_query: None,
+            connected_compatibility_mode: None,
             identifier_quote: None,
             dedicated_transaction_query_cancel: false,
         })
@@ -2515,6 +2519,7 @@ impl AgentDriverClient {
             shared_runtime: Some(runtime),
             agent_session_id: Some(agent_session_id),
             cached_query: None,
+            connected_compatibility_mode: None,
             identifier_quote: None,
             dedicated_transaction_query_cancel: false,
         }
@@ -2586,6 +2591,10 @@ impl AgentDriverClient {
         timeout_duration: Option<Duration>,
         cancel_token: Option<CancellationToken>,
     ) -> Result<T, AgentCallError> {
+        if matches!(method, "connect" | "open_session" | "disconnect" | "close_session" | "shutdown") {
+            self.identifier_quote = None;
+            self.connected_compatibility_mode = None;
+        }
         validate_zookeeper_route_capability(self.handshake.as_ref(), method, &params)?;
         if let Some(runtime) = &self.shared_runtime {
             let agent_session_id = self.agent_session_id.clone();
@@ -2906,6 +2915,12 @@ impl AgentDriverClient {
 
     pub(crate) fn apply_connect_result(&mut self, result: &Value) {
         self.session_exact_metadata_identity = result.get("exactMetadataIdentity").and_then(Value::as_bool);
+        self.set_identifier_quote(result.get("identifierQuote").and_then(Value::as_str).map(str::to_owned));
+        self.connected_compatibility_mode = result
+            .get("compatibilityMode")
+            .and_then(Value::as_str)
+            .filter(|mode| !mode.trim().is_empty())
+            .map(str::to_owned);
     }
 
     pub async fn open_session(&mut self, agent_session_id: &str, mut params: Value) -> Result<Value, String> {
@@ -2951,6 +2966,15 @@ impl AgentDriverClient {
 
     pub async fn connection_info(&mut self, timeout_duration: Option<Duration>) -> Result<AgentConnectionInfo, String> {
         self.call_method_with_timeout(AgentMethod::ConnectionInfo, serde_json::json!({}), timeout_duration).await
+    }
+
+    /// Identifier quoting is fixed when the agent opens the session.
+    pub fn identifier_quote(&self) -> Option<&str> {
+        self.identifier_quote.as_deref()
+    }
+
+    pub fn connected_compatibility_mode(&self) -> Option<&str> {
+        self.connected_compatibility_mode.as_deref()
     }
 
     pub fn set_identifier_quote(&mut self, identifier_quote: Option<String>) {
@@ -4210,8 +4234,6 @@ pub fn agent_supports_capability(handshake: Option<&AgentHandshake>, capability:
         capability,
         AgentCapability::ZooKeeperEndpointRoutes
             | AgentCapability::ExactMetadataIdentityV1
-            | AgentCapability::ObjectListCommentsV1
-            | AgentCapability::TableListCommentsV1
             | AgentCapability::BlobBindStatementsV1
             | AgentCapability::PlRoutineInspectV1
             | AgentCapability::PlRoutineExecuteV2
@@ -4898,6 +4920,7 @@ impl AgentDriverClient {
             shared_runtime: None,
             agent_session_id: None,
             cached_query: None,
+            connected_compatibility_mode: None,
             identifier_quote: None,
             dedicated_transaction_query_cancel: false,
         }
@@ -5000,6 +5023,7 @@ mod tests {
             shared_runtime: None,
             agent_session_id: None,
             cached_query: None,
+            connected_compatibility_mode: None,
             identifier_quote: None,
             dedicated_transaction_query_cancel: false,
         };
@@ -6116,6 +6140,7 @@ for line in sys.stdin:
             shared_runtime: None,
             agent_session_id: None,
             cached_query: None,
+            connected_compatibility_mode: None,
             identifier_quote: None,
             dedicated_transaction_query_cancel: false,
         };
@@ -7844,11 +7869,9 @@ for line in sys.stdin:
         assert_eq!(AgentCapability::ExactMetadataIdentityV1.as_str(), "exact_metadata_identity_v1");
         assert_eq!(AgentCapability::DatapumpV1.as_str(), "datapump_v1");
         assert_eq!(AgentCapability::QueryPageBytesV1.as_str(), "query_page_bytes_v1");
-        assert_eq!(AgentCapability::ObjectListCommentsV1.as_str(), "object_list_comments_v1");
-        assert_eq!(AgentCapability::TableListCommentsV1.as_str(), "table_list_comments_v1");
         assert_eq!(AgentCapability::PlRoutineInspectV1.as_str(), "pl_routine_inspect_v1");
         assert_eq!(AgentCapability::PlRoutineExecuteV2.as_str(), "pl_routine_execute_v2");
-        assert_eq!(AgentCapability::ALL.len(), 40);
+        assert_eq!(AgentCapability::ALL.len(), 38);
     }
 
     #[test]
@@ -8226,25 +8249,6 @@ for line in sys.stdin:
         assert!(handshake.supports(AgentCapability::Metadata));
         assert!(!handshake.supports(AgentCapability::Query));
         assert!(!handshake.supports(AgentCapability::Kv));
-    }
-
-    #[test]
-    fn object_list_comments_requires_explicit_process_support() {
-        assert!(!agent_supports_capability(None, AgentCapability::TableListCommentsV1));
-        assert!(!agent_supports_capability(None, AgentCapability::ObjectListCommentsV1));
-        let mut handshake = AgentHandshake {
-            protocol_version: AGENT_PROTOCOL_VERSION,
-            agent_protocol_version: AGENT_PROTOCOL_VERSION,
-            capabilities: vec!["metadata".into()],
-            pl_debug: None,
-        };
-        assert!(!agent_supports_capability(Some(&handshake), AgentCapability::ObjectListCommentsV1));
-        assert!(!agent_supports_capability(Some(&handshake), AgentCapability::TableListCommentsV1));
-        handshake.capabilities.push("object_list_comments_v1".into());
-        assert!(agent_supports_capability(Some(&handshake), AgentCapability::ObjectListCommentsV1));
-        assert!(!agent_supports_capability(Some(&handshake), AgentCapability::TableListCommentsV1));
-        handshake.capabilities.push("table_list_comments_v1".into());
-        assert!(agent_supports_capability(Some(&handshake), AgentCapability::TableListCommentsV1));
     }
 
     #[test]

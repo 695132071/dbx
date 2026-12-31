@@ -6836,13 +6836,10 @@ pub fn map_column_type(source_type: &str, source_db: &DatabaseType, target_db: &
         },
         "double" | "double precision" | "float8" => match target_db {
             target_db if is_postgres_transfer_dialect(target_db) => "DOUBLE PRECISION".into(),
-            // Oracle has no bare `DOUBLE` data type; the only accepted ANSI spelling is
-            // the two-word `DOUBLE PRECISION` (an alias for FLOAT(126)). Emitting
-            // `DOUBLE` failed `CREATE TABLE` with `ORA-00902: invalid datatype`, so a
-            // PostgreSQL `double precision` column could not be transferred to Oracle
-            // at all. OceanBase's Oracle mode follows Oracle's parser. Dameng does
-            // accept the bare spelling and keeps it.
-            DatabaseType::Oracle | DatabaseType::OceanbaseOracle => "DOUBLE PRECISION".into(),
+            // Oracle rejects bare DOUBLE. OceanBase Oracle 4.2/4.4 also reject
+            // the ANSI spelling (#13851), so use the same native double as imports.
+            DatabaseType::Oracle => "DOUBLE PRECISION".into(),
+            DatabaseType::OceanbaseOracle => "BINARY_DOUBLE".into(),
             _ => "DOUBLE".into(),
         },
         "decimal" | "numeric" | "number" if *target_db == DatabaseType::DuckDb => duckdb_decimal_type(&t),
@@ -14574,9 +14571,20 @@ pub(crate) async fn build_package_transfer_structure(
         target_db_type,
         source_pool_key,
         target_pool_key,
+        &|_| Ok(()),
     )
     .await
 }
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferPreviewProgress {
+    pub foreign_keys: bool,
+    pub completed: usize,
+    pub total: usize,
+}
+
+pub type PreviewCallback<'a> = dyn Fn(TransferPreviewProgress) -> Result<(), String> + Send + Sync + 'a;
 
 pub async fn preview_transfer_ownership(
     state: &Arc<AppState>,
@@ -14585,6 +14593,27 @@ pub async fn preview_transfer_ownership(
     target_db_type: &DatabaseType,
     source_pool_key: &str,
     target_pool_key: &str,
+) -> Result<TransferOwnershipPreview, String> {
+    preview_transfer_ownership_with_progress(
+        state,
+        request,
+        source_db_type,
+        target_db_type,
+        source_pool_key,
+        target_pool_key,
+        &|_| Ok(()),
+    )
+    .await
+}
+
+pub async fn preview_transfer_ownership_with_progress(
+    state: &Arc<AppState>,
+    request: &TransferRequest,
+    source_db_type: &DatabaseType,
+    target_db_type: &DatabaseType,
+    source_pool_key: &str,
+    target_pool_key: &str,
+    progress: &PreviewCallback<'_>,
 ) -> Result<TransferOwnershipPreview, String> {
     if request.has_package_selection() {
         validate_transfer_request(request)?;
@@ -14639,6 +14668,7 @@ pub async fn preview_transfer_ownership(
                 target_db_type,
                 source_pool_key,
                 target_pool_key,
+                progress,
             )
             .await?,
         )
@@ -19379,12 +19409,10 @@ for line in sys.stdin:
             visible_databases: None,
             visible_database_patterns: None,
             visible_schemas: None,
-            schema_visibility: None,
             show_system_schemas: false,
             sidebar_auto_load_all_tables: false,
             show_database_links: None,
             show_native_jobs: None,
-            show_extensions: None,
             show_user_admin: None,
             attached_databases: Vec::new(),
             init_script: None,
@@ -19916,6 +19944,7 @@ CREATE TABLE "Other"."prefix""Source"."NAME" ("ID" INT);"#;
             column_sortables: Vec::new(),
             spatial_columns: vec![],
             raw_key_cells: Vec::new(),
+            raw_blob_cells: None,
             spatial_values: vec![],
             rows,
             affected_rows: 0,
@@ -31319,12 +31348,10 @@ SELECT 1 FROM dual"#
             visible_databases: None,
             visible_database_patterns: None,
             visible_schemas: None,
-            schema_visibility: None,
             show_system_schemas: false,
             sidebar_auto_load_all_tables: false,
             show_database_links: None,
             show_native_jobs: None,
-            show_extensions: None,
             show_user_admin: None,
             attached_databases: Vec::new(),
             init_script: None,
@@ -31553,6 +31580,30 @@ SELECT 1 FROM dual"#
         assert!(ddl.contains("\"TINY\" SMALLINT"), "{ddl}");
         assert!(!ddl.contains("BIGINT"), "{ddl}");
         assert!(!ddl.contains("TINYINT"), "{ddl}");
+    }
+
+    #[test]
+    fn transfer_create_table_mysql_double_to_oceanbase_oracle_uses_binary_double() {
+        let columns = vec![test_column("WORK_YEAR", "double"), test_column("COMPANY_YEAR", "varchar(500)")];
+        let ddl = generate_create_table_ddl(
+            &columns,
+            "BASEDATA_HR_USERINFO",
+            "hr",
+            "HR",
+            &DatabaseType::OceanbaseOracle,
+            &DatabaseType::Mysql,
+            None,
+            None,
+        );
+        assert!(ddl.contains("\"WORK_YEAR\" BINARY_DOUBLE"), "{ddl}");
+        assert!(ddl.contains("\"COMPANY_YEAR\" VARCHAR(500 CHAR)"), "{ddl}");
+        assert!(!ddl.contains("DOUBLE PRECISION"), "{ddl}");
+
+        for source in ["DOUBLE", "double(12,3)", "double unsigned", "double precision"] {
+            assert_eq!(map_column_type(source, &DatabaseType::Mysql, &DatabaseType::OceanbaseOracle), "BINARY_DOUBLE");
+            assert_eq!(map_column_type(source, &DatabaseType::Mysql, &DatabaseType::Oracle), "DOUBLE PRECISION");
+            assert_eq!(map_column_type(source, &DatabaseType::Mysql, &DatabaseType::Mysql), source);
+        }
     }
 
     #[test]
@@ -31866,7 +31917,7 @@ SELECT 1 FROM dual"#
             assert_eq!(map_column_type(source, &DatabaseType::Postgres, &DatabaseType::Oracle), "DOUBLE PRECISION");
             assert_eq!(
                 map_column_type(source, &DatabaseType::Postgres, &DatabaseType::OceanbaseOracle),
-                "DOUBLE PRECISION"
+                "BINARY_DOUBLE"
             );
         }
 
